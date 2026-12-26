@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -235,11 +236,33 @@ func sessionToken(r *http.Request) string {
 	return ""
 }
 
-// clientIP strips the ephemeral port so the rate limit budget belongs to the
-// caller, not to a single connection.
+// clientIP is the address a rate limit budget belongs to. Public traffic reaches
+// quartz through a proxy on this host, so there RemoteAddr is always loopback and
+// would put every visitor in one shared budget: anyone could lock everybody out.
+// Cloudflare's CF-Connecting-IP is believed only on those loopback connections; a
+// direct client could forge it.
+//
+// IPv6 is cut to its /64, the block a single customer gets, so changing address
+// inside it doesn't buy a new budget.
 func clientIP(r *http.Request) string {
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
 		return host
 	}
-	return r.RemoteAddr
+	if ip.IsLoopback() {
+		if real, err := netip.ParseAddr(r.Header.Get("CF-Connecting-IP")); err == nil {
+			ip = real
+		}
+	}
+	ip = ip.Unmap().WithZone("")
+	if ip.Is6() {
+		if block, err := ip.Prefix(64); err == nil {
+			return block.String()
+		}
+	}
+	return ip.String()
 }
